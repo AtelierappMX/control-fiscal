@@ -1,34 +1,86 @@
-/* DATOS. Se guardan solo en este aparato (IndexedDB). El ejemplo vive en otra base, separada de los datos reales. */
+/* DATOS. Se guardan primero en este aparato (IndexedDB). Con cuenta, cada cambio entra además a la cola «por subir».
+   El ejemplo vive en otra base, separada de los datos reales, y nunca se sube. */
 (function (g) {
   'use strict';
   const CF = g.CF = g.CF || {};
-  const ALM = ['movimientos', 'negocios', 'config'];
-  let bd = null;
+  const ALM = ['movimientos', 'negocios', 'config'], TODO = [...ALM, 'cola', 'sync'], REAL = 'control-fiscal';
+  const bds = {}; let act = REAL;
   const pide = r => new Promise((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
   const fin = t => new Promise((ok, no) => { t.oncomplete = () => ok(); t.onerror = t.onabort = () => no(t.error || Error('No se pudo guardar.')); });
+  const marca = () => crypto.getRandomValues(new Uint32Array(2)).join('-');
+  // Va en la misma operación que el cambio: se guardan los dos o ninguno.
+  function encola(t, cambios) {
+    if (act !== REAL) return;
+    const r = t.objectStore('sync').get('sync');
+    r.onsuccess = () => { if (r.result && r.result.usuario) mete(t, cambios); };
+  }
+  function mete(t, cambios) { for (const c of cambios) t.objectStore('cola').put({ k: c.tabla + '/' + c.id, tabla: c.tabla, id: c.id, borrado: !c.datos, datos: c.datos || {}, editado: Date.now(), n: marca() }); }
+  const pon = (t, f) => { const s = t.objectStore(f.tabla); f.borrado ? s.delete(f.id) : s.put({ ...f.datos, id: f.id }); };
+  const avisa = () => { if (act === REAL && CF.datos.alGuardar) CF.datos.alGuardar(); };
   CF.datos = {
+    alGuardar: null,
     async abrir(nombre) {
-      if (bd) bd.close();
-      const r = indexedDB.open(nombre, 1);
-      r.onupgradeneeded = () => { for (const a of ALM) r.result.createObjectStore(a, { keyPath: 'id' }); };
-      bd = await pide(r);
-      bd.onversionchange = () => bd.close();
+      if (!bds[nombre]) {
+        const r = indexedDB.open(nombre, 2);
+        r.onupgradeneeded = () => { for (const a of TODO) if (!r.result.objectStoreNames.contains(a)) r.result.createObjectStore(a, { keyPath: a === 'cola' ? 'k' : 'id' }); };
+        const b = bds[nombre] = await pide(r);
+        b.onversionchange = () => { b.close(); delete bds[nombre]; };
+      }
+      act = nombre;
     },
     async leer() {
-      const t = bd.transaction(ALM), [m, n, c] = await Promise.all(ALM.map(a => pide(t.objectStore(a).getAll())));
+      const t = bds[act].transaction(ALM), [m, n, c] = await Promise.all(ALM.map(a => pide(t.objectStore(a).getAll())));
       return { movimientos: m, negocios: n, config: c.find(x => x.id === 'config') || { id: 'config' } };
     },
-    async guardar(almacen, lista) { const t = bd.transaction(almacen, 'readwrite'), s = t.objectStore(almacen); for (const x of [].concat(lista)) s.put(x); await fin(t); },
-    async borrar(almacen, id) { const t = bd.transaction(almacen, 'readwrite'); t.objectStore(almacen).delete(id); await fin(t); },
+    async guardar(almacen, lista) {
+      const l = [].concat(lista), t = bds[act].transaction([almacen, 'cola', 'sync'], 'readwrite');
+      for (const x of l) t.objectStore(almacen).put(x);
+      encola(t, l.map(x => ({ tabla: almacen, id: x.id, datos: x }))); await fin(t); avisa();
+    },
+    async borrar(almacen, id) { const t = bds[act].transaction([almacen, 'cola', 'sync'], 'readwrite'); t.objectStore(almacen).delete(id); encola(t, [{ tabla: almacen, id }]); await fin(t); avisa(); },
     // Todo o nada: si algo falla, se queda lo que había.
     async reemplazar(d) {
-      const t = bd.transaction(ALM, 'readwrite');
-      for (const a of ALM) t.objectStore(a).clear();
-      for (const m of d.movimientos) t.objectStore('movimientos').put(m);
-      for (const n of d.negocios) t.objectStore('negocios').put(n);
-      t.objectStore('config').put({ ...d.config, id: 'config' });
+      const antes = await this.leer(), t = bds[act].transaction(TODO, 'readwrite'), nuevos = { movimientos: d.movimientos, negocios: d.negocios, config: [{ ...d.config, id: 'config' }] }, cam = [];
+      for (const a of ALM) {
+        const s = t.objectStore(a), ids = new Set(nuevos[a].map(x => x.id)); s.clear();
+        for (const x of nuevos[a]) { s.put(x); cam.push({ tabla: a, id: x.id, datos: x }); }
+        if (a !== 'config') for (const x of antes[a]) if (!ids.has(x.id)) cam.push({ tabla: a, id: x.id });
+      }
+      encola(t, cam); await fin(t); avisa();
+    },
+
+    // --- Para la sincronización: siempre sobre los datos reales, aunque se esté viendo el ejemplo ---
+    async estado() { const t = bds[REAL].transaction(['cola', 'sync']), [s, n] = await Promise.all([pide(t.objectStore('sync').get('sync')), pide(t.objectStore('cola').count())]); return { usuario: '', version: 0, ...s, pendientes: n }; },
+    cola: n => pide(bds[REAL].transaction('cola').objectStore('cola').getAll(null, n)),
+    // Quita de la cola lo subido, salvo que se haya vuelto a editar mientras subía; luego pone lo que ganó en el servidor.
+    async subido(lista, ganaron) {
+      const t = bds[REAL].transaction(TODO, 'readwrite'), q = t.objectStore('cola'), g2 = new Map(ganaron.map(f => [f.tabla + '/' + f.id, f]));
+      for (const c of lista) { const r = q.get(c.k); r.onsuccess = () => { if (r.result && r.result.n === c.n) { q.delete(c.k); if (g2.has(c.k)) pon(t, g2.get(c.k)); } }; }
       await fin(t);
-    }
+    },
+    async bajado(filas, version) {
+      const t = bds[REAL].transaction(TODO, 'readwrite'), s = t.objectStore('sync');
+      for (const f of filas) { const r = t.objectStore('cola').get(f.tabla + '/' + f.id); r.onsuccess = () => { if (!r.result) pon(t, f); }; }
+      const r = s.get('sync'); r.onsuccess = () => { if (r.result) s.put({ ...r.result, version }); };
+      await fin(t);
+    },
+    // Primera vez en este aparato: junta lo de aquí con lo de la cuenta, sin repetir negocios.
+    async enlazar(usuario, filas, version) {
+      const t = bds[REAL].transaction(TODO, 'readwrite'), [m, n, c] = await Promise.all(ALM.map(a => pide(t.objectStore(a).getAll())));
+      const en = a => new Set(filas.filter(f => f.tabla === a).map(f => f.id)), fm = en('movimientos'), fn = en('negocios'), vivos = filas.filter(f => f.tabla === 'negocios' && !f.borrado), sube = [], cambia = {};
+      for (const x of n) if (!fn.has(x.id)) {
+        const otro = vivos.find(f => f.datos.nombre.trim().toLowerCase() === x.nombre.trim().toLowerCase());
+        if (otro) { cambia[x.id] = otro.id; t.objectStore('negocios').delete(x.id); }
+        else if (vivos.length && !m.some(y => y.negocio === x.id)) t.objectStore('negocios').delete(x.id);
+        else sube.push({ tabla: 'negocios', id: x.id, datos: x });
+      }
+      for (const x of m) if (!fm.has(x.id)) { const y = cambia[x.negocio] ? { ...x, negocio: cambia[x.negocio] } : x; if (y !== x) t.objectStore('movimientos').put(y); sube.push({ tabla: 'movimientos', id: y.id, datos: y }); }
+      if (c.length && !en('config').has('config')) sube.push({ tabla: 'config', id: 'config', datos: c[0] });
+      for (const f of filas) pon(t, f);
+      t.objectStore('cola').clear(); mete(t, sube); t.objectStore('sync').put({ id: 'sync', usuario, version });
+      await fin(t);
+    },
+    async vaciar() { const t = bds[REAL].transaction(TODO, 'readwrite'); for (const a of TODO) t.objectStore(a).clear(); await fin(t); }
   };
 
   // --- Respaldo con contraseña: AES-GCM de 256 bits; la llave sale de la contraseña con PBKDF2 ---
