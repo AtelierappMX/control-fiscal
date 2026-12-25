@@ -1,0 +1,6 @@
+*.xlsx
+*.xml
+respaldo-*.json
+*.cer
+*.key
+*.pfx

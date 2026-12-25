@@ -1,0 +1,1 @@
+{ "name": "Control fiscal", "short_name": "Control fiscal", "lang": "es-MX", "start_url": "./index.html", "scope": "./", "display": "standalone", "background_color": "#f7f4ea", "theme_color": "#1f4f46", "icons": [{ "src": "icono.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }] }
